@@ -46,8 +46,9 @@ loses its engine with a side torso, gets a rough rumble of three seconds. A
 pilot who ejects from an intact mech gets a short, lighter one.
 
 Each footstep thumps the left or the right side of the platform, and heavier
-mechs stomp harder. The thumps use the Suspension effect of SimHub, which you
-have to switch on in each motion profile. SimHub plays that effect only while
+mechs stomp harder. The thumps use the Suspension effect of SimHub. It is
+switched on in the starter profiles, and you have to switch it on in profiles
+of your own. SimHub plays that effect only while
 the mech moves. The plugin reads from the animation of the mech which foot came
 down.
 
