@@ -87,7 +87,7 @@
       "HeaveOffset": 0.0,
       "EnableHeaveOffset": false,
       "EnableActuatorStrokeLimit": false,
-      "ActuatorsStroke": 150.0,
+      "ActuatorsStroke": 0.0,
       "ActuatorsStrokeLimit": 99999.0
     },
     "SecondaryActuatorStrokeLimitAndOffsetOverride": {
@@ -1266,7 +1266,7 @@
           ]
         },
         "Gain": 100.0,
-        "IsEnabled": false
+        "IsEnabled": true
       }
     },
     {

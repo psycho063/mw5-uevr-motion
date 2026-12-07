@@ -1266,7 +1266,7 @@
           ]
         },
         "Gain": 100.0,
-        "IsEnabled": false
+        "IsEnabled": true
       }
     },
     {
