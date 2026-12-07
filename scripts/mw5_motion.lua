@@ -78,6 +78,10 @@ uevr.sdk.callbacks.on_frame(function()
 end)
 
 local function text(s) imgui.text(tostring(s)) end
+local function heading(label)
+    imgui.spacing()
+    imgui.text_colored(label, 0xFF8FC9EC)
+end
 
 local function slider(store, label, key, format)
     local meta = status.keys[key]
@@ -119,6 +123,38 @@ local function bounce()
     text("Higher: jumps and landings hit harder. Lower: softer.")
     check("Safety net for mechs without bounce data", "HeaveSafetyNet")
     defaults("bounce", {"HeaveComfortG", "HeaveGain", "HeaveLimitG", "HeaveSafetyNet"})
+    heading("Softer bounce at a fast pace")
+    text("Fast steps rattle. This scales the running bounce down as the steps get faster.")
+    text("A mech takes about 1 step a second at a slow walk and 2 at a full run.")
+    check("Soften the bounce as the steps get faster", "HeaveCadenceEnable")
+    slider(general, "Starts at (steps per second)", "HeaveCadenceStart")
+    text("Higher: only faster mechs are softened. Lower: slower mechs are softened too.")
+    slider(general, "Complete at (steps per second)", "HeaveCadenceFull")
+    text("Higher: the reduction comes in more gradually. Lower: it is reached sooner.")
+    slider(general, "Share of the bounce left at a full run", "HeaveCadenceMin")
+    text("Higher: more bounce at top speed. Lower: less. 1 leaves the bounce as it is.")
+    local live = status.frame or {}
+    if type(live.StepsPerSecond) == "number" and live.StepsPerSecond > 0 then
+        text(string.format("Now: %.2f steps a second, %.0f %% of the bounce is sent.", live.StepsPerSecond, (live.CadenceFactor or 1) * 100))
+    end
+    defaults("cadence", {"HeaveCadenceEnable", "HeaveCadenceStart", "HeaveCadenceFull", "HeaveCadenceMin"})
+end
+
+local function jumps()
+    text("Lift-offs and landings are sent up to the heave limit of the Bounce group.")
+    text("This scales that limit down for lift-off and for small jumps. Nothing gets harder.")
+    check("Scale lift-offs and landings", "JumpScaleEnable")
+    slider(general, "Lift-off share", "JumpLiftOffShare")
+    text("Higher: lift-off kicks harder. Lower: softer. 1 is the full limit.")
+    slider(general, "Share for the smallest landing", "JumpLandingMinShare")
+    text("Higher: small hops land harder. Lower: softer.")
+    slider(general, "Fall speed for a full landing (m/s)", "JumpLandingFullSpeed", "%.0f")
+    text("Higher: only very fast falls land at full strength. Lower: more landings do.")
+    local live = status.frame or {}
+    if live.Airborne == 1 or (type(live.JumpShare) == "number" and live.JumpShare < 0.999) then
+        text(string.format("Now: fell at up to %.0f m/s, %.0f %% of the heave limit.", live.FallSpeedMps or 0, (live.JumpShare or 1) * 100))
+    end
+    defaults("jumps", {"JumpScaleEnable", "JumpLiftOffShare", "JumpLandingMinShare", "JumpLandingFullSpeed"})
 end
 
 local function this_mech()
@@ -205,11 +241,6 @@ local function footsteps()
     slider(general, "Assault", "StompAssaultStrength")
     if status.chassis ~= "" and status.weight ~= "" then text("This mech is " .. status.weight .. ".") end
     defaults("stomps", {"StompEnable", "StompLightStrength", "StompMediumStrength", "StompHeavyStrength", "StompAssaultStrength"})
-end
-
-local function heading(label)
-    imgui.spacing()
-    imgui.text_colored(label, 0xFF8FC9EC)
 end
 
 local function part_destruction()
@@ -346,6 +377,11 @@ local function telemetry()
     line("Bounce expected at this speed", number(f.BouncePeakG, "%.2f G"))
     line("Share of the bounce that is sent", number(type(f.HeaveFactor) == "number" and f.HeaveFactor * 100 or nil, "%.0f %%"))
     line("Safety net", number(type(f.SafetyGain) == "number" and f.SafetyGain * 100 or nil, "%.0f %%"))
+    line("Steps per second", number(f.StepsPerSecond, "%.2f"))
+    line("Share left by the pace factor", number(type(f.CadenceFactor) == "number" and f.CadenceFactor * 100 or nil, "%.0f %%"))
+    line("In the air", yes(f.Airborne))
+    line("Fastest fall of this jump", number(f.FallSpeedMps, "%.1f m/s"))
+    line("Share of the heave limit in force", number(type(f.JumpShare) == "number" and f.JumpShare * 100 or nil, "%.0f %%"))
 
     heading("Effects sent to SimHub")
     line("Gear (2 while MASC runs)", number(s.gear, "%.0f"))
@@ -391,6 +427,7 @@ uevr.sdk.callbacks.on_draw_ui(function()
     text("Motion platforms can injure people. Change values in small steps.")
     text("A slider applies when you release it. Changes are saved to mw5_motion.cfg.")
     group("Bounce", bounce)
+    group("Jumps and landings", jumps)
     local mech_label = status.chassis == "" and "This mech" or ("This mech: " .. status.chassis)
     group(mech_label .. "###thismech", this_mech)
     group("Smoothing", smoothing)

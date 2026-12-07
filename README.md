@@ -4,7 +4,7 @@ MW5 Motion is a [UEVR](https://github.com/praydog/UEVR) plugin that sends motion
 telemetry and haptic effects from MechWarrior 5: Mercenaries to
 [SimHub](https://www.simhubdash.com/) for motion platforms.
 
-The current version is 0.14.0, and the plugin is still in development. It was
+The current version is 0.16.1, and the plugin is still in development. It was
 tested on one 3DOF platform with the MechWarriorVR mod. The plugin needs no MW5
 mod and works with or without mods such as YetAnotherMechlab.
 
@@ -169,6 +169,9 @@ higher and a lower value does. These settings matter most:
 | `HeaveComfortG` | Running bounces harder | Running is softer, and the cap starts at a lower speed |
 | `HeaveGain` | All vertical motion is stronger | All vertical motion is weaker |
 | `HeaveLimitG` | Jumps and landings hit harder | Jumps and landings are softer |
+| `HeaveCadenceMin` | More bounce is left at top speed | Fast mechs rattle less |
+| `JumpLandingMinShare` | Small hops land harder | Small hops land softer |
+| `JumpLiftOffShare` | Lift-off kicks harder | Lift-off is softer |
 | `...SmoothingHz` | Motion reacts faster with more jitter | Motion is smoother but slower |
 
 A `[Chassis]` block at the end of the file changes motion settings for one
@@ -190,8 +193,16 @@ no mech exceeds `HeaveComfortG`.
   and is held at the comfort level above the speed where the mech reaches it.
 - The cap **works per chassis**. All variants share the animations of their
   chassis and differ only in speed, which is measured during play.
-- The cap **does not limit jumps and landings**. It fades out while the jump
-  jets are in use.
+- The cap **does not limit jumps and landings**. It fades out while the mech is
+  in the air.
+- **Jumps are scaled by their size.** The heave limit applies in full only to a
+  landing after a fast fall. A small hop lands at 40% of it, and a lift-off is
+  sent at 75% of it. Nothing is sent harder than the limit. Falls without jump
+  jets count as jumps too.
+- A **pace factor** scales the running bounce down as the steps get faster,
+  because fast steps rattle. The bounce is untouched up to 1.4 steps per second
+  and falls to half at 2 steps per second, which is a full run. It applies to
+  every mech, also to one that the cap does not hold.
 - A **safety net** slowly reduces any bounce that stays above 1.25 times the
   comfort level. It covers mechs without data and limping mechs.
 

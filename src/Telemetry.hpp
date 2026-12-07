@@ -44,6 +44,9 @@ struct Sample {
     // mech was entered. stepsKnown is false when the animation cannot be read.
     uint32_t leftSteps{}, rightSteps{};
     bool stepsKnown{};
+    // In the air, as the game says (falling, with or without jump jets).
+    // airborneKnown is false when the game cannot be asked.
+    bool airborne{}, airborneKnown{};
     uint8_t deathCause{};
     int32_t mascType{}, jetState{};
     float mascGauge{}, mascWarningPoint{}, mascDamagePoint{};
@@ -85,6 +88,22 @@ struct Settings {
     // slow limiter that eases the heave down while it stays above 1.25 times the
     // comfort level on the ground.
     bool heaveSafetyNet{true};
+    // Cadence factor. The cap holds the bounce at one level however fast the
+    // steps come, and twice the hits a second at the same G is rattle. So all
+    // running heave is scaled by the step rate: untouched up to cadenceStart
+    // steps a second, down to cadenceMin of it at cadenceFull. A mech takes about
+    // one step a second at a slow walk and two at a full run. Jumps and landings
+    // are not scaled.
+    bool heaveCadence{true};
+    double cadenceStart{1.4}, cadenceFull{2.0}, cadenceMin{0.5};
+    // Jump scaling. Left alone, every lift-off and every landing from more than a
+    // hop arrives at about the same strength. So while the mech is in the air and
+    // just after it lands, the soft ceiling (heaveLimitG) is scaled by a share:
+    // for the landing, landingMinShare up to a fall speed of landingSoftMps,
+    // rising to 1 at landingFullMps; for the lift-off, liftOffShare. Nothing is
+    // ever sent harder than without it.
+    bool jumpScale{true};
+    double landingMinShare{0.4}, landingSoftMps{8}, landingFullMps{30}, liftOffShare{0.75};
     double maxAccelerationG{10}, maxAngularSpeedDeg{720};
     double teleportDistanceM{10}, maxDeltaSeconds{0.1};
     double eventHoldSeconds{0.1}; // minimum time event flags stay set; 0 = one sample
@@ -101,6 +120,12 @@ struct Frame {
     // Comfort cap diagnostics: predicted bounce before the cap (peak G, 0 for an
     // unknown chassis), the factor applied for it and the safety net's gain.
     float BouncePeakG{}, HeaveFactor{1}, SafetyGain{1};
+    // Step rate (steps a second, 0 if unknown) and the cadence factor applied for it.
+    float StepsPerSecond{}, CadenceFactor{1};
+    // Jump scaling: in the air or not, the fastest fall of this jump so far (m/s)
+    // and the share of the heave limit in force.
+    int32_t Airborne{};
+    float FallSpeedMps{}, JumpShare{1};
     int32_t GaitKnown{};
     float GameSpeedKmh{}, MaxSpeedKmh{}, Throttle{}; // as the game reports them
     // X=lateral/right, Y=vertical/up, Z=longitudinal/forward.
@@ -129,6 +154,11 @@ private:
     bool hasPrevious{}, hasVelocity{}, hasRates{};
     double mascStartHold{}, mascEndHold{}, jumpStartHold{}, jumpEndHold{};
     double jumpEase{}, heaveEnvelope{}, safetyGain{1};
+    // Step rate measured from the feet, for a chassis without gait data.
+    uint32_t stepTotal{};double stepTimer{-1}, stepRate{};bool stepSeen{};
+    // Jump scaling: time in the air, the fastest fall, the time left of the
+    // landing and lift-off windows.
+    double airTime{}, sinkPeak{}, landingHold{}, liftHold{};int lastJets{};bool jetJump{};
     uint32_t sequence{}, discontinuities{};
 };
 // Step rhythm and pelvis travel of a mech moving at speedKmh.
@@ -142,6 +172,11 @@ double bounce_peak(double speedKmh, const Settings& settings);
 // The factor that keeps that bounce at or below the comfort level; 1 when it
 // already is, when the chassis is unknown or when the cap is off.
 double comfort_factor(double speedKmh, const Settings& settings);
+// The factor that softens all running heave as the steps come faster: 1 up to
+// cadenceStart steps a second, falling to cadenceMin at cadenceFull and beyond.
+double cadence_factor(double stepsPerSecond, const Settings& settings);
+// The share of the heave limit a landing gets after falling at fallMps.
+double landing_share(double fallMps, const Settings& settings);
 // Moves the settings that shape the motion (heave levels and gain, smoothing)
 // from their live values towards `target` over about a second, so a change made
 // while the game runs never steps the platform. Everything else is taken from

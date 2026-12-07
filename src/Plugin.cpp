@@ -26,7 +26,7 @@
 using API=uevr::API;
 using Object=API::UObject;
 namespace {
-constexpr const char* kVersion="0.14.0";
+constexpr const char* kVersion="0.16.1";
 // Set when GaitLearning is on: the reader then also fetches the mech's root
 // transform. Off by default, and nothing of the learner runs while it is off.
 std::atomic_bool g_learning{false};
@@ -121,6 +121,8 @@ struct Mech {
     Object *pawn{},*cockpit{},*masc{},*jets{},*heat{},*root{},*living{};
     API::UFunction *toWorld{},*rootToWorld{},*speed{},*maxSpeed{},*throttle{};
     API::UFunction *hasMasc{},*engaged{},*gauge{},*hasJets{},*jetState{},*heatPercent{},*isDead{},*causeFlags{};
+    // In the air or not, from the movement component of the mech.
+    Object* movement{};API::UFunction* isFalling{};
     int32_t warningOffset{-1},damageOffset{-1},typeOffset{-1};
     bool isMech{};double retryIn{},tagRetryIn{};
     // Front and rear armour of the left [0] and right [1] torso, to tell from
@@ -166,6 +168,9 @@ struct Mech {
         heatPercent=getter(heat,L"GetHeatAsPercent",4);
         // The verdict of the game on the mech, which covers every way a mech can die.
         isDead=getter(living,L"IsDead",1);causeFlags=getter(living,L"GetCauseOfDeathFlags",1);
+        movement=call<Object*>(pawn,getter(pawn,L"GetMechMovementComponent",sizeof(Object*)));
+        isFalling=getter(movement,L"IsFalling",1);
+        note(isFalling?"in the air or not is read from the game: falls without jump jets count as jumps":"in the air or not cannot be read from the game: only jump jet jumps are scaled");
         // Side torsos carry front armour on an armoured container and rear armour
         // on a plain one; both report a share that only ever falls under fire.
         for(auto c:components(pawn)) {
@@ -288,6 +293,7 @@ Reader sample_game(mw5::Sample* out,float dt) {
     out->jetState=out->jetsInstalled?call<uint8_t>(m.jets,m.jetState):0;
     out->deathKnown=m.isDead!=nullptr;out->dead=call<uint8_t>(m.living,m.isDead)!=0;
     out->deathCause=out->dead?call<uint8_t>(m.living,m.causeFlags):0;
+    out->airborneKnown=m.isFalling!=nullptr;out->airborne=call<uint8_t>(m.movement,m.isFalling)!=0;
     // From which side each torso was last hit: whichever armour fell last. When
     // both fall in one frame (the torso itself going), the verdict stands.
     if(m.frontArmor&&m.rearArmor)for(int i=0;i<2;++i) {
@@ -703,6 +709,10 @@ class MW5Motion final:public uevr::Plugin {
         target.heaveLimitG=live("HeaveLimitG");
         target.heaveComfortG=live("HeaveComfortG");
         target.heaveSafetyNet=live("HeaveSafetyNet")!=0;
+        target.heaveCadence=live("HeaveCadenceEnable")!=0;
+        target.cadenceStart=live("HeaveCadenceStart");target.cadenceFull=live("HeaveCadenceFull");target.cadenceMin=live("HeaveCadenceMin");
+        target.jumpScale=live("JumpScaleEnable")!=0;
+        target.landingMinShare=live("JumpLandingMinShare");target.landingFullMps=live("JumpLandingFullSpeed");target.liftOffShare=live("JumpLiftOffShare");
         target.bounceRatio=get("CockpitBounceRatio",0.75,0.1,2);
         // The chassis's gait: the profile folder's file first, then the built-in table.
         target.gait={};gaitSource="none";
@@ -1016,6 +1026,12 @@ class MW5Motion final:public uevr::Plugin {
         if(f.OutputActive!=seen.OutputActive)event(now,f.OutputActive?"output active":f.Stale?"output off: game thread stalled":f.Paused?"output off: paused":"output off");
         if(f.PhysicsDiscontinuityCounter!=seen.PhysicsDiscontinuityCounter)event(now,"motion history reset (discontinuity "+std::to_string(f.PhysicsDiscontinuityCounter)+")");
         if(f.MascEngaged!=seen.MascEngaged)event(now,std::string("MASC ")+(f.MascEngaged?"engaged":"disengaged")+", gauge "+std::to_string(f.MascGauge));
+        if(f.Airborne!=seen.Airborne&&f.OutputActive) {
+            char line[160];
+            if(f.Airborne)snprintf(line,sizeof(line),"in the air");
+            else snprintf(line,sizeof(line),"landed: fell at up to %.1f m/s, landing sent at %.0f%% of the heave limit",f.FallSpeedMps,f.JumpShare*100);
+            event(now,line);
+        }
         if(f.JumpJetState!=seen.JumpJetState)event(now,std::string("jump jets ")+jets[f.JumpJetState&3]);
         if(f.MaxSpeedKmh!=seen.MaxSpeedKmh&&f.OutputActive)event(now,"top speed "+std::to_string(f.MaxSpeedKmh)+" km/h");
         bool sameFrame=f.Sequence==seen.Sequence;
@@ -1023,13 +1039,13 @@ class MW5Motion final:public uevr::Plugin {
         if(!rows.is_open()||now<nextRow||sameFrame)return;
         nextRow=std::max(nextRow+1000/rowHz,now);
         char line[700];
-        int n=snprintf(line,sizeof(line),"%.3f,%u,%.5f,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.3f,%d,%.4f,%d,%.4f,%u,%d,%d,%.0f,%.2f,%.3f,%.4f,%.4f,%.3f,%.3f\n",
+        int n=snprintf(line,sizeof(line),"%.3f,%u,%.5f,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.3f,%d,%.4f,%d,%.4f,%u,%d,%d,%.0f,%.2f,%.3f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%d,%.2f,%.3f\n",
             (now-started)/1000.0,f.Sequence,f.DeltaTime,f.OutputActive,f.Paused,f.PositionX,f.PositionY,f.PositionZ,
             f.RollDegrees,f.PitchDegrees,f.YawDegrees,f.RollSpeed,f.PitchSpeed,f.YawSpeed,
             f.LocalVelocityX,f.LocalVelocityY,f.LocalVelocityZ,f.LocalAccelerationX,f.LocalAccelerationY,f.LocalAccelerationZ,
             f.SpeedKmh,f.GameSpeedKmh,f.MaxSpeedKmh,f.Throttle,f.MascEngaged,f.MascGauge,f.JumpJetState,f.HeatPercent,f.PhysicsDiscontinuityCounter,
             hapticSettings.gear&&haptics.mascGear?2:1,hapticSettings.abs&&haptics.absActive?1:0,hapticSettings.engine?haptics.rpm:0.0,
-            f.GroundSpeedKmh,f.BouncePeakG,f.HeaveFactor,f.SafetyGain,haptics.suspension[0],haptics.suspension[1]);
+            f.GroundSpeedKmh,f.BouncePeakG,f.HeaveFactor,f.SafetyGain,haptics.suspension[0],haptics.suspension[1],f.StepsPerSecond,f.CadenceFactor,f.Airborne,f.FallSpeedMps,f.JumpShare);
         if(n<=0)return;
         rows.write(line,n);recorded+=static_cast<uint64_t>(n);
         if(recorded>=kRecordLimit){rows.close();event(now,"sample recording stopped: size limit reached");}
@@ -1179,7 +1195,7 @@ public:
             rows<<"TimeS,Sequence,DeltaTime,Active,Paused,PosX,PosY,PosZ,RollDeg,PitchDeg,YawDeg,RollSpeed,PitchSpeed,YawSpeed,"
                   "VelLateral,VelVertical,VelForward,AccLateral,AccVertical,AccForward,SpeedKmh,GameSpeedKmh,MaxSpeedKmh,Throttle,"
                   "MascEngaged,MascGauge,JumpJetState,HeatPercent,Discontinuities,Gear,AbsActive,EngineRpm,"
-                  "GroundSpeedKmh,BouncePeakG,HeaveFactor,SafetyGain,StompLeft,StompRight\n";
+                  "GroundSpeedKmh,BouncePeakG,HeaveFactor,SafetyGain,StompLeft,StompRight,StepsPerSecond,CadenceFactor,Airborne,FallSpeedMps,JumpShare\n";
             g_notesEnabled=events.is_open();
             g_deathProbe=events.is_open()&&setting(cfg,"DebugDeathProbe",0,0,1)!=0;
             g_footProbe=events.is_open()&&setting(cfg,"DebugFootProbe",0,0,1)!=0;

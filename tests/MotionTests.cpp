@@ -14,7 +14,7 @@ void check(bool b,const char* text){if(!b){std::cerr<<"FAIL: "<<text<<'\n';std::
 bool near(double a,double b,double epsilon=0.001){return std::abs(a-b)<epsilon;}
 Sample base(){Sample s{};s.valid=true;s.controlled=true;s.identity=1;s.dt=0.01;return s;}
 // No smoothing and no cockpit yaw correction: outputs follow the inputs exactly.
-Settings raw(){Settings c{};c.yawOffsetDeg=0;c.positionHz=c.velocityHz=c.accelerationHz=c.angularHz=0;c.eventHoldSeconds=0;c.heaveLimitG=0;c.heaveComfortG=0;c.heaveSafetyNet=false;return c;}
+Settings raw(){Settings c{};c.yawOffsetDeg=0;c.positionHz=c.velocityHz=c.accelerationHz=c.angularHz=0;c.eventHoldSeconds=0;c.heaveLimitG=0;c.heaveComfortG=0;c.heaveSafetyNet=false;c.heaveCadence=false;return c;}
 int main(){
     Settings cfg=raw();Sample s=base();Sampler sampler;Frame f{};
     check(!sampler.update(s,cfg).OutputActive,"first sample neutral");
@@ -200,7 +200,7 @@ int main(){
     check(near(stride(pxh,7.2).bounceM,pxh.walkBounceM/2)&&stride(pxh,0).bounceM==0,"walk fades in from standing");
 
     // Predicted bounce and the comfort factor.
-    Settings comfort{};comfort.yawOffsetDeg=0;comfort.heaveLimitG=0;comfort.heaveSafetyNet=false;comfort.heaveComfortG=3;
+    Settings comfort{};comfort.yawOffsetDeg=0;comfort.heaveLimitG=0;comfort.heaveSafetyNet=false;comfort.heaveComfortG=3;comfort.heaveCadence=false; // these checks are about the cap alone
     check(near(smoothing_loss(2,comfort),std::pow(0.5,1.5),1e-6),"three 2 Hz stages at 2 Hz");
     Settings lighter=comfort;lighter.accelerationHz=0;check(near(smoothing_loss(2,lighter),0.5,1e-6),"a stage set to 0 passes everything");
     comfort.gait=pxh;
@@ -472,5 +472,97 @@ int main(){
     steps.stomp(true,50,ts);check(near(steps.thumpSize[0],1),"no thump exceeds the limit");
     HapticSettings quiet=ts;quiet.stomps=false;HapticState noSteps{};noSteps.stomp(true,1,quiet);noSteps.update(moving,quiet);
     check(noSteps.suspension[0]==0,"StompEnable 0 switches the footsteps off");
+
+    {
+    // Cadence factor: all running heave is softened as the steps come faster.
+    Settings pace{};
+    check(cadence_factor(1.0,pace)==1&&cadence_factor(1.4,pace)==1,"walking pace and up to 1.4 steps a second: untouched");
+    check(near(cadence_factor(1.7,pace),0.75)&&near(cadence_factor(2.0,pace),0.5)&&near(cadence_factor(3.0,pace),0.5),"down to half at two steps a second, and no further");
+    pace.cadenceMin=0.8;check(near(cadence_factor(2.0,pace),0.8),"HeaveCadenceMin sets how far it goes");
+    pace.cadenceMin=0.5;pace.cadenceStart=1.6;pace.cadenceFull=1.8;check(cadence_factor(1.6,pace)==1&&near(cadence_factor(1.7,pace),0.75)&&near(cadence_factor(1.8,pace),0.5),"start and full move the ramp");
+    pace.cadenceFull=1.6;check(cadence_factor(1.59,pace)==1&&near(cadence_factor(1.61,pace),0.5),"full at or below start is a plain step");
+    pace=Settings{};pace.heaveCadence=false;check(cadence_factor(2.0,pace)==1,"HeaveCadenceEnable 0 switches it off");
+    // In the sampler: a steady bob at a given ground speed, with the gait of the Phoenix Hawk.
+    // Returns the largest heave sent and the frame's diagnostics.
+    struct Bob { double peak{};Frame last{}; };
+    auto bob=[&](Settings c,double kmh,int jets,Gait gait,bool feet) {
+        Sampler sampler;Bob out;Sample s=base();s.dt=0.01f;
+        c.gait=gait;c.yawOffsetDeg=0;c.heaveLimitG=0;c.heaveComfortG=0;c.heaveSafetyNet=false;
+        double hz=gait.known()?stride(gait,kmh).stepsPerSecond:2,phase=0;uint32_t stepsDone=0;
+        for(int i=0;i<1200;++i) {
+            double t=i*0.01;phase+=hz*0.01;
+            s.position={kmh/3.6*t,0,0.3*std::sin(2*pi*hz*t)};s.jetState=jets;
+            if(feet){s.stepsKnown=true;if(phase>=1){phase-=1;++stepsDone;}s.leftSteps=(stepsDone+1)/2;s.rightSteps=stepsDone/2;}
+            out.last=sampler.update(s,c);
+            if(i>600)out.peak=std::max(out.peak,static_cast<double>(std::abs(out.last.LocalAccelerationY)));
+        }
+        return out;
+    };
+    Settings on{},off{};off.heaveCadence=false;
+    auto runOn=bob(on,100.8,JetsInactive,pxh,false),runOff=bob(off,100.8,JetsInactive,pxh,false);
+    check(near(runOn.last.StepsPerSecond,2,0.01)&&near(runOn.last.CadenceFactor,0.5,0.01)&&near(runOn.peak,0.5*runOff.peak,0.02*runOff.peak),"a full run at two steps a second sends half the heave");
+    auto walkOn=bob(on,40,JetsInactive,pxh,false),walkOff=bob(off,40,JetsInactive,pxh,false);
+    check(walkOn.last.StepsPerSecond<1.4&&walkOn.last.CadenceFactor==1&&near(walkOn.peak,walkOff.peak,1e-6),"a slow pace is sent in full");
+    auto midOn=bob(on,80,JetsInactive,pxh,false);
+    check(midOn.last.CadenceFactor<0.95&&midOn.last.CadenceFactor>0.55,"in between it is reduced partly");
+    auto jumpOn=bob(on,100.8,JetsActive,pxh,false);
+    check(near(jumpOn.last.CadenceFactor,1,1e-6)&&near(jumpOn.peak,runOff.peak,0.02*runOff.peak),"jumps keep their full strength");
+    // A chassis without gait data: the step rate is measured from the feet.
+    auto unknownFeet=bob(on,100,JetsInactive,Gait{},true),unknownBlind=bob(on,100,JetsInactive,Gait{},false);
+    check(near(unknownFeet.last.StepsPerSecond,2,0.1)&&near(unknownFeet.last.CadenceFactor,0.5,0.05),"without gait data the feet give the step rate");
+    check(unknownBlind.last.StepsPerSecond==0&&unknownBlind.last.CadenceFactor==1,"and with neither, nothing is reduced");
+    }
+
+    {
+    // Jump scaling: the heave limit is scaled for lift-off and by fall speed for the landing.
+    Settings jump{};
+    check(near(landing_share(0,jump),0.4)&&near(landing_share(8,jump),0.4)&&near(landing_share(19,jump),0.7)&&near(landing_share(30,jump),1)&&near(landing_share(60,jump),1),"a hop lands at 40% of the limit, a fall at 30 m/s or more at all of it");
+    jump.landingMinShare=0.6;jump.landingFullMps=20;check(near(landing_share(5,jump),0.6)&&near(landing_share(14,jump),0.8)&&near(landing_share(20,jump),1),"both ends can be moved");
+    // A mech standing, then in the air falling at a steady speed, then stopped dead by the ground.
+    // Returns the hardest heave sent at touchdown, in G, and the frame at that moment.
+    struct Fall { double peakG{};Frame landed{}; };
+    auto drop=[&](Settings c,double fallMps,double seconds,bool known,int jetsInAir) {
+        Sampler sampler;Fall out;Sample s=base();s.dt=0.01f;double z=1000,t=0;
+        c.heaveLimitG=6;c.heaveCadence=false;c.maxAccelerationG=100; // let the spike reach the limit in full
+        auto step=[&](double speedDown,bool air,int jets) {
+            z-=speedDown*0.01;t+=0.01;s.position={0,0,z};s.airborneKnown=known;s.airborne=known&&air;s.jetState=jets;
+            s.timestampMs=static_cast<uint64_t>(t*1000);
+            return sampler.update(s,c);
+        };
+        for(int i=0;i<50;++i)step(0,false,JetsInactive);
+        for(int i=0;i<static_cast<int>(seconds*100);++i)step(fallMps,true,jetsInAir);
+        // Without the answer of the game, the jet state lasts until after touchdown.
+        for(int i=0;i<60;++i){Frame f=step(0,false,!known&&i<30?jetsInAir:JetsInactive);if(std::abs(f.LocalAccelerationY)/gravity>out.peakG){out.peakG=std::abs(f.LocalAccelerationY)/gravity;out.landed=f;}}
+        return out;
+    };
+    Settings scaled=raw(),plain=raw();plain.jumpScale=false;
+    auto big=drop(scaled,35,2,true,JetsInactive),bigPlain=drop(plain,35,2,true,JetsInactive);
+    check(near(big.peakG,6,0.05)&&near(big.peakG,bigPlain.peakG,0.01)&&near(big.landed.JumpShare,1)&&near(big.landed.FallSpeedMps,35,0.5),"a big fall lands as hard as without scaling, and never harder");
+    auto medium=drop(scaled,19,2,true,JetsInactive);
+    check(near(medium.peakG,6*0.7,0.06)&&near(medium.landed.JumpShare,0.7,0.01),"a medium fall lands at its share of the limit");
+    auto hop=drop(scaled,5,0.5,true,JetsCooldown);
+    check(near(hop.peakG,6*0.4,0.05)&&near(hop.landed.JumpShare,0.4),"a small hop on the jets lands at 40% of it");
+    check(near(drop(scaled,5,0.5,true,JetsInactive).peakG,6,0.05),"a moment in the air without jets and without a real fall is a run over rough ground, not a jump");
+    auto ledge=drop(scaled,12,1,true,JetsInactive);
+    check(near(ledge.landed.JumpShare,0.4+0.6*4/22,0.01)&&near(ledge.peakG,6*(0.4+0.6*4/22),0.06),"a real fall off a ledge, without jets, is scaled by its speed");
+    check(near(drop(plain,5,0.5,true,JetsCooldown).peakG,6,0.05),"JumpScaleEnable 0 leaves every landing at the limit");
+    check(near(drop(scaled,12,0.1,true,JetsInactive).peakG,6,0.05),"a blink in the air is not a jump");
+    check(near(drop(scaled,5,0.5,false,JetsCooldown).peakG,6*0.4,0.05),"when the game cannot say, busy jump jets mark the jump");
+    check(near(drop(scaled,5,0.5,false,JetsInactive).peakG,6,0.05),"and without either there is nothing to scale");
+    // Lift-off: the jets fire and throw the mech upwards.
+    auto lift=[&](Settings c,double bobDown=0) {
+        Sampler sampler;Sample s=base();s.dt=0.01f;double z=0,t=0,peak=0;c.heaveLimitG=6;c.heaveCadence=false;c.maxAccelerationG=100;
+        for(int i=0;i<120;++i) {
+            bool firing=i>=50;if(firing)z+=20*0.01;else z-=bobDown*0.01;t+=0.01;
+            s.position={0,0,z};s.jetState=firing?JetsActive:JetsInactive;s.airborneKnown=true;s.airborne=firing;
+            s.timestampMs=static_cast<uint64_t>(t*1000);
+            peak=std::max(peak,std::abs(static_cast<double>(sampler.update(s,c).LocalAccelerationY))/gravity);
+        }
+        return peak;
+    };
+    check(near(lift(scaled),6*0.75,0.05)&&near(lift(plain),6,0.05),"lift-off is sent at its own share, 75% of the limit");
+    Settings softLift=raw();softLift.liftOffShare=0.5;check(near(lift(softLift),3,0.05),"JumpLiftOffShare sets it");
+    check(near(lift(scaled,6),6*0.75,0.05),"the downward bob of a running mech does not cancel the lift-off share");
+    }
     std::cout<<"All motion tests passed\n";return 0;
 }

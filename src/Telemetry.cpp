@@ -61,6 +61,17 @@ double comfort_factor(double speedKmh,const Settings& cfg) {
     return level>0&&peak>level?level/peak:1;
 }
 
+double cadence_factor(double stepsPerSecond,const Settings& cfg) {
+    if(!cfg.heaveCadence||!(stepsPerSecond>cfg.cadenceStart))return 1;
+    double least=std::clamp(cfg.cadenceMin,0.0,1.0),span=cfg.cadenceFull-cfg.cadenceStart;
+    double share=span>0?std::min(1.0,(stepsPerSecond-cfg.cadenceStart)/span):1;
+    return 1-(1-least)*share;
+}
+double landing_share(double fallMps,const Settings& cfg) {
+    double least=std::clamp(cfg.landingMinShare,0.0,1.0),span=cfg.landingFullMps-cfg.landingSoftMps;
+    double part=span>0?std::clamp((fallMps-cfg.landingSoftMps)/span,0.0,1.0):fallMps>=cfg.landingFullMps?1.0:0.0;
+    return least+(1-least)*part;
+}
 void ease_settings(Settings& live,const Settings& target,double dt) {
     // About 95% of the way in 0.9 s. zeroIsOff: 0 switches the feature off, so
     // sliding through small values would briefly do the opposite of what is asked.
@@ -101,6 +112,8 @@ void Sampler::reset() {
     position=velocity=acceleration=rates={};
     mascStartHold=mascEndHold=jumpStartHold=jumpEndHold=0;
     jumpEase=heaveEnvelope=0;safetyGain=1;
+    stepTotal=0;stepTimer=-1;stepRate=0;stepSeen=false;
+    airTime=sinkPeak=landingHold=liftHold=0;lastJets=0;jetJump=false;
 }
 Frame Sampler::update(Sample s,const Settings& cfg) {
     Frame f{};f.Sequence=++sequence;
@@ -148,10 +161,59 @@ Frame Sampler::update(Sample s,const Settings& cfg) {
     // after touchdown), so lift-off and landing keep their full kick.
     double groundKmh=std::hypot(local.x,local.y)*3.6;
     double factor=comfort_factor(groundKmh,cfg);
-    bool jumping=s.jetState!=JetsInactive;
+    // Jump scaling. In the air is what the game says, or the jump jets being
+    // busy when it cannot be asked. The game also says "in the air" for moments
+    // of an ordinary run over rough ground, so being in the air only counts as
+    // a jump once the jets were used in it or the mech falls faster than a
+    // running mech bobs (landingSoftMps).
+    bool jets=s.jetState!=JetsInactive;
+    bool air=s.airborneKnown?s.airborne:jets;
+    bool fired=s.jetState==JetsActive&&lastJets!=JetsActive;
+    lastJets=s.jetState;
+    // Firing the jets opens the lift-off window and starts a new jump, also
+    // straight after a landing.
+    if(fired){liftHold=1;landingHold=0;sinkPeak=0;}
+    else if(liftHold>0)liftHold=std::max(0.0,liftHold-s.dt);
+    bool touchdown=false;
+    if(air) {
+        airTime+=s.dt;sinkPeak=std::max(sinkPeak,-velocity.z);
+        if(jets||liftHold>0)jetJump=true;
+    } else {
+        touchdown=airTime>=0.15&&(jetJump||sinkPeak>=cfg.landingSoftMps);
+        // Touchdown opens the landing window; the fall speed stays until it closes.
+        // The jet state already lasts past touchdown, so it needs no window.
+        if(touchdown&&s.airborneKnown)landingHold=0.8;
+        airTime=0;jetJump=false;
+        if(landingHold>0)landingHold=std::max(0.0,landingHold-s.dt);
+        if(landingHold<=0&&liftHold<=0)sinkPeak=0;
+    }
+    bool flying=air&&airTime>=0.15&&(jetJump||sinkPeak>=cfg.landingSoftMps);
+    // The lift-off window closes when the mech has left the ground and sinks, or
+    // lands, so a short hop still gets its landing share. Before it has left the
+    // ground, the bob of a running mech must not close it.
+    if(touchdown||landingHold>0||(flying&&-velocity.z>2))liftHold=0;
+    double jumpShare=!cfg.jumpScale?1:liftHold>0?std::clamp(cfg.liftOffShare,0.0,1.0):flying||landingHold>0?landing_share(sinkPeak,cfg):1;
+    // The cap and the cadence factor ease off for the same time.
+    bool jumping=jets||(cfg.jumpScale&&(flying||landingHold>0));
     jumpEase=jumping?std::min(1.0,jumpEase+s.dt/0.3):std::max(0.0,jumpEase-s.dt/0.5);
     factor=1-(1-factor)*(1-jumpEase);
-    double heave=acceleration.z*cfg.heaveGain*factor;
+    // Cadence factor: the step rate from the gait at this ground speed, or, for
+    // a chassis without one, measured from the feet coming down.
+    uint32_t total=s.leftSteps+s.rightSteps;
+    if(!s.stepsKnown||!stepSeen||total<stepTotal){stepTimer=-1;stepRate=0;}
+    else if(total!=stepTotal) {
+        // Two feet in one frame, or the first step after a rest, time nothing.
+        if(total-stepTotal==1&&stepTimer>0.1&&stepTimer<3)stepRate=stepRate>0?0.5*stepRate+0.5/stepTimer:1/stepTimer;
+        stepTimer=0;
+    }
+    else if(stepTimer>=0)stepTimer+=s.dt;
+    stepTotal=total;stepSeen=s.stepsKnown;
+    // A foot that is overdue means the mech has slowed down or stopped.
+    double measured=stepTimer>0&&stepRate>0?std::min(stepRate,1/stepTimer):stepRate;
+    if(stepTimer>3)measured=stepRate=0;
+    double steps=cfg.gait.known()?stride(cfg.gait,groundKmh).stepsPerSecond:measured;
+    double pace=1-(1-cadence_factor(steps,cfg))*(1-jumpEase);
+    double heave=acceleration.z*cfg.heaveGain*factor*pace;
     // Safety net: follow the peaks of the heave on the ground and, while they
     // stay above 1.25 times the comfort level, ease a second gain down slowly.
     if(cfg.heaveSafetyNet&&cfg.heaveComfortG>0) {
@@ -166,8 +228,10 @@ Frame Sampler::update(Sample s,const Settings& cfg) {
     f.GroundSpeedKmh=bounded(groundKmh,10000);
     f.BouncePeakG=bounded(bounce_peak(groundKmh,cfg)/gravity,1000);
     f.HeaveFactor=static_cast<float>(factor);f.SafetyGain=static_cast<float>(safetyGain);
+    f.StepsPerSecond=static_cast<float>(steps);f.CadenceFactor=static_cast<float>(pace);
     f.GaitKnown=cfg.gait.known();
-    double ceiling=cfg.heaveLimitG*gravity;
+    f.Airborne=flying;f.FallSpeedMps=static_cast<float>(sinkPeak);f.JumpShare=static_cast<float>(jumpShare);
+    double ceiling=cfg.heaveLimitG*gravity*jumpShare;
     if(ceiling>0)heave=ceiling*std::tanh(heave/ceiling);
     f.LocalAccelerationY=bounded(heave*cfg.verticalSign,limit);
     f.LocalAccelerationZ=bounded(acceleration.x*cfg.longitudinalSign,limit);
@@ -223,7 +287,7 @@ std::string json(const Frame& f) {
     FIELD(Paused);FIELD(OutputActive);FIELD(FrameValid);FIELD(Stale);
     FIELD(Sequence);FIELD(TimestampMS);FIELD(DeltaTime);FIELD(PhysicsDiscontinuityCounter);
     FIELD(SpeedMps);FIELD(SpeedKmh);FIELD(GroundSpeedKmh);FIELD(GameSpeedKmh);FIELD(MaxSpeedKmh);FIELD(Throttle);
-    FIELD(GaitKnown);FIELD(BouncePeakG);FIELD(HeaveFactor);FIELD(SafetyGain);
+    FIELD(GaitKnown);FIELD(BouncePeakG);FIELD(HeaveFactor);FIELD(SafetyGain);FIELD(StepsPerSecond);FIELD(CadenceFactor);FIELD(Airborne);FIELD(FallSpeedMps);FIELD(JumpShare);
     FIELD(LocalVelocityX);FIELD(LocalVelocityY);FIELD(LocalVelocityZ);
     FIELD(LocalAccelerationX);FIELD(LocalAccelerationY);FIELD(LocalAccelerationZ);
     FIELD(GForceLateral);FIELD(GForceVertical);FIELD(GForceLongitudinal);
